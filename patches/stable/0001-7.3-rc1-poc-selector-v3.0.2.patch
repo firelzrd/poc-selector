@@ -1,28 +1,28 @@
-From 2f337aaed6493d96257ea641fa6bb0c3d6306ac9 Mon Sep 17 00:00:00 2001
+From efdcbb5792b663fb327163f02c3819ededfb2f07 Mon Sep 17 00:00:00 2001
 From: Masahito S <firelzrd@gmail.com>
-Date: Sat, 26 Sep 2026 00:38:37 +0900
-Subject: [PATCH] 7.3-rc1-poc-selector-v3.0.0
+Date: Tue, 1 Dec 2026 18:48:24 +0900
+Subject: [PATCH] 7.3-rc1-poc-selector-v3.0.2
 
 ---
  include/linux/sched.h          |   23 +
  include/linux/sched/topology.h |   31 +
  init/Kconfig                   |   13 +
- kernel/sched/core.c            |    4 +
+ kernel/sched/core.c            |    7 +
  kernel/sched/ext/ext.c         |    7 +
- kernel/sched/fair.c            |  168 ++-
+ kernel/sched/fair.c            |  181 ++-
  kernel/sched/idle.c            |   10 +
- kernel/sched/poc_selector.c    | 2261 ++++++++++++++++++++++++++++++++
- kernel/sched/poc_selector.h    |  129 ++
- kernel/sched/poc_sync.h        |  143 ++
+ kernel/sched/poc_selector.c    | 2247 ++++++++++++++++++++++++++++++++
+ kernel/sched/poc_selector.h    |  160 +++
+ kernel/sched/poc_sync.h        |  140 ++
  kernel/sched/sched.h           |    7 +
  kernel/sched/topology.c        |    3 +
- 12 files changed, 2762 insertions(+), 37 deletions(-)
+ 12 files changed, 2792 insertions(+), 37 deletions(-)
  create mode 100644 kernel/sched/poc_selector.c
  create mode 100644 kernel/sched/poc_selector.h
  create mode 100644 kernel/sched/poc_sync.h
 
 diff --git a/include/linux/sched.h b/include/linux/sched.h
-index 8b3d47a325..ba6ef1569d 100644
+index 8b3d47a325..e2e1a48f7b 100644
 --- a/include/linux/sched.h
 +++ b/include/linux/sched.h
 @@ -814,6 +814,26 @@ struct wake_q_node {
@@ -32,7 +32,7 @@ index 8b3d47a325..ba6ef1569d 100644
 +#ifdef CONFIG_SCHED_POC_SELECTOR
 +/* Learned WF_SYNC honesty of a waker, see kernel/sched/fair.c */
 +struct poc_sync {
-+	u64				mark;		/* own exec at the pending sync wake + 1, 0 = none */
++	u64				mark;		/* times the pending sync wake, see poc_sync_flip() */
 +	u16				hist;		/* last 16 resolved sync wakes, bit = 1: a lie */
 +	u16				chain;		/* same 16, bit = 1: more sync wakes joined it */
 +	u8				lie_log2;	/* log2 of how long a lie ran on, in ns, rounded up */
@@ -63,7 +63,7 @@ index 8b3d47a325..ba6ef1569d 100644
  	struct sched_dl_entity		dl;
  	struct sched_dl_entity		*dl_server;
 diff --git a/include/linux/sched/topology.h b/include/linux/sched/topology.h
-index b5d9d7c2b8..b2e3732f3b 100644
+index b5d9d7c2b8..2126b56e15 100644
 --- a/include/linux/sched/topology.h
 +++ b/include/linux/sched/topology.h
 @@ -86,6 +86,37 @@ struct sched_domain_shared {
@@ -90,7 +90,7 @@ index b5d9d7c2b8..b2e3732f3b 100644
 +	 * Writers: atomic_or / atomic64_set on the shared cacheline.
 +	 */
 +	atomic64_t	poc_busy_mask ____cacheline_aligned;
-+	atomic_t	poc_pending[8] ____cacheline_aligned;	/* 8 chunks x 8 LLC CPUs */
++	atomic64_t	poc_pending ____cacheline_aligned;	/* one bit per LLC CPU */
 +
 +	/*
 +	 * Read-only lookup tables (written once at init).
@@ -129,7 +129,7 @@ index 8583d9f06c..145429cc7a 100644
  	bool "Kernel->user space relay support (formerly relayfs)"
  	select IRQ_WORK
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
-index f782751920..f8eb88da53 100644
+index f782751920..83404503c6 100644
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
 @@ -4583,6 +4583,10 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
@@ -143,6 +143,16 @@ index f782751920..f8eb88da53 100644
  
  	/* A delayed task cannot be in clone(). */
  	WARN_ON_ONCE(p->se.sched_delayed);
+@@ -7235,6 +7239,9 @@ static void __sched notrace __schedule(int sched_mode)
+ 		 * changes to task_struct made by pick_next_task().
+ 		 */
+ 		RCU_INIT_POINTER(rq->curr, next);
++#ifdef CONFIG_SCHED_POC_SELECTOR
++		poc_sync_note_switch(prev, next);
++#endif
+ 
+ 		/*
+ 		 * The membarrier system call requires each architecture
 diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
 index 10af28a9f2..ef4ff8805f 100644
 --- a/kernel/sched/ext/ext.c
@@ -169,7 +179,7 @@ index 10af28a9f2..ef4ff8805f 100644
  		sch->ops.name, scx_switched_all() ? "" : " (partial)");
  	kobject_uevent(&sch->kobj, KOBJ_ADD);
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
-index 8dff37059f..ae98b89c83 100644
+index 8dff37059f..f0bddcd5e5 100644
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
 @@ -1303,7 +1303,7 @@ static bool update_deadline(struct cfs_rq *cfs_rq, struct sched_entity *se)
@@ -198,12 +208,12 @@ index 8dff37059f..ae98b89c83 100644
  
 +#ifdef CONFIG_SCHED_POC_SELECTOR
 +	if (flags & DEQUEUE_SLEEP)
-+		poc_sync_note_sleep(rq, p);
++		poc_sync_note_sleep(p);
 +#endif
  	if (!p->se.sched_delayed)
  		util_est_dequeue(&rq->cfs, p);
  
-@@ -8616,6 +8624,20 @@ void __update_idle_core(struct rq *rq)
+@@ -8616,6 +8624,33 @@ void __update_idle_core(struct rq *rq)
  	rcu_read_unlock();
  }
  
@@ -212,11 +222,24 @@ index 8dff37059f..ae98b89c83 100644
 + */
 +static inline bool is_idle_core(int cpu)
 +{
-+	int sibling;
++	const unsigned long *bits = cpumask_bits(cpu_smt_mask(cpu));
++	unsigned int w;
 +
-+	for_each_cpu(sibling, cpu_smt_mask(cpu)) {
-+		if (!available_idle_cpu(sibling))
-+			return false;
++	/*
++	 * Walk the mask words in place: for_each_cpu() calls find_next_bit()
++	 * for each sibling and once more to find the end, and this runs for
++	 * most wakeups, up to four times.
++	 */
++	for (w = 0; w < BITS_TO_LONGS(nr_cpumask_bits); w++) {
++		unsigned long m = bits[w];
++
++		while (m) {
++			int sibling = w * BITS_PER_LONG + __ffs(m);
++
++			if (!available_idle_cpu(sibling))
++				return false;
++			m &= m - 1;
++		}
 +	}
 +	return true;
 +}
@@ -224,7 +247,7 @@ index 8dff37059f..ae98b89c83 100644
  /*
   * Scan the entire LLC domain for idle cores; this dynamically switches off if
   * there are no idle cores left in the system; tracked through
-@@ -8943,16 +8965,55 @@ static inline bool asym_fits_cpu(unsigned long util,
+@@ -8943,16 +8978,55 @@ static inline bool asym_fits_cpu(unsigned long util,
  	return true;
  }
  
@@ -281,7 +304,7 @@ index 8dff37059f..ae98b89c83 100644
  	/*
  	 * On asymmetric system, update task utilization because we will check
  	 * that the task fits with CPU's capacity.
-@@ -8969,23 +9030,15 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
+@@ -8969,23 +9043,15 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
  	 */
  	lockdep_assert_irqs_disabled();
  
@@ -312,7 +335,7 @@ index 8dff37059f..ae98b89c83 100644
  
  	/*
  	 * Allow a per-cpu kthread to stack with the wakee if the
-@@ -9003,24 +9056,6 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
+@@ -9003,24 +9069,6 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
  		return prev;
  	}
  
@@ -337,7 +360,7 @@ index 8dff37059f..ae98b89c83 100644
  	/*
  	 * For asymmetric CPU capacity systems, our domain of interest is
  	 * sd_asym_cpucapacity rather than sd_llc.
-@@ -9045,6 +9080,46 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
+@@ -9045,6 +9093,46 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
  	if (!sd)
  		return target;
  
@@ -384,7 +407,7 @@ index 8dff37059f..ae98b89c83 100644
  	if (sched_smt_active()) {
  		has_idle_core = test_idle_cores(target);
  
-@@ -9059,6 +9134,9 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
+@@ -9059,6 +9147,9 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
  	if ((unsigned)i < nr_cpumask_bits)
  		return i;
  
@@ -394,7 +417,7 @@ index 8dff37059f..ae98b89c83 100644
  	/*
  	 * For cluster machines which have lower sharing cache like L2 or
  	 * LLC Tag, we tend to find an idle CPU in the target's cluster
-@@ -9070,6 +9148,9 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
+@@ -9070,6 +9161,9 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
  	if ((unsigned int)recent_used_cpu < nr_cpumask_bits)
  		return recent_used_cpu;
  
@@ -404,7 +427,7 @@ index 8dff37059f..ae98b89c83 100644
  	return target;
  }
  
-@@ -9751,8 +9832,13 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+@@ -9751,8 +9845,13 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
  		return sched_balance_find_dst_cpu(sd, p, cpu, prev_cpu, sd_flag);
  
  	/* Fast path */
@@ -420,7 +443,7 @@ index 8dff37059f..ae98b89c83 100644
  
  	return new_cpu;
  }
-@@ -9906,6 +9992,10 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
+@@ -9906,6 +10005,10 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
  	struct sched_entity *nse, *se = &donor->se, *pse = &p->se;
  	struct cfs_rq *cfs_rq = &rq->cfs;
  	int cse_is_idle, pse_is_idle;
@@ -431,7 +454,7 @@ index 8dff37059f..ae98b89c83 100644
  
  	/*
  	 * XXX Getting preempted by higher class, try and find idle CPU?
-@@ -9914,6 +10004,10 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
+@@ -9914,6 +10017,10 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
  	    donor->sched_class != &fair_sched_class)
  		return;
  
@@ -472,10 +495,10 @@ index eb73b65ce6..1d37215060 100644
  	 * be set, propagate it into PREEMPT_NEED_RESCHED.
 diff --git a/kernel/sched/poc_selector.c b/kernel/sched/poc_selector.c
 new file mode 100644
-index 0000000000..54c646c1a8
+index 0000000000..60e6cf95bc
 --- /dev/null
 +++ b/kernel/sched/poc_selector.c
-@@ -0,0 +1,2261 @@
+@@ -0,0 +1,2247 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Piece-Of-Cake (POC) CPU Selector
@@ -530,7 +553,7 @@ index 0000000000..54c646c1a8
 +#define SCHED_POC_SELECTOR_AUTHOR   "Masahito Suzuki"
 +#define SCHED_POC_SELECTOR_PROGNAME "Piece-Of-Cake (POC) CPU Selector"
 +
-+#define SCHED_POC_SELECTOR_VERSION  "3.0.0"
++#define SCHED_POC_SELECTOR_VERSION  "3.0.2"
 +
 +/**************************************************************
 + * Static keys:
@@ -1064,30 +1087,24 @@ index 0000000000..54c646c1a8
 +	unsigned int head = 0, tail = 0;
 +	u8 ring[64];
 +	u64 busy = 0;
-+	int i;
++	u64 s;
 +
-+	for (i = 0; i < 8; i++) {
-+		unsigned int s;
++	s = (u64)atomic64_xchg(&sd_share->poc_pending, 0);
++	if (s)
++		busy = (u64)atomic64_read(&sd_share->poc_busy_mask);
++	while (s) {
++		int b = __ffs64(s);
++		int cpu = base + b;
 +
-+		if (!atomic_read(&sd_share->poc_pending[i]))
++		s &= s - 1;
++		if (cpu >= nr_cpu_ids || !cpu_online(cpu))
 +			continue;
-+		s = (unsigned int)atomic_xchg(&sd_share->poc_pending[i], 0);
-+		if (!head)
-+			busy = (u64)atomic64_read(&sd_share->poc_busy_mask);
-+		while (s) {
-+			int b = (i * 8) + __ffs(s);
-+			int cpu = base + b;
-+
-+			s &= s - 1;
-+			if (cpu >= nr_cpu_ids || !cpu_online(cpu))
-+				continue;
-+			prefetch(&cpu_rq(cpu)->poc_busy_bit);
-+			ring[head++] = b;
-+			if (head - tail > budget) {
-+				b = ring[tail++];
-+				busy &= ~(1ULL << b);
-+				busy |= READ_ONCE(cpu_rq(base + b)->poc_busy_bit);
-+			}
++		prefetch(&cpu_rq(cpu)->poc_busy_bit);
++		ring[head++] = b;
++		if (head - tail > budget) {
++			b = ring[tail++];
++			busy &= ~(1ULL << b);
++			busy |= READ_ONCE(cpu_rq(base + b)->poc_busy_bit);
 +		}
 +	}
 +	if (!head)
@@ -1105,12 +1122,7 @@ index 0000000000..54c646c1a8
 +/* nothing pending is the common case: check without a stack frame */
 +void poc_aggregate(struct sched_domain_shared *sd_share)
 +{
-+	unsigned int any = 0;
-+	int i;
-+
-+	for (i = 0; i < 8; i++)
-+		any |= (unsigned int)atomic_read(&sd_share->poc_pending[i]);
-+	if (any)
++	if (atomic64_read(&sd_share->poc_pending))
 +		poc_aggregate_pull(sd_share);
 +}
 +/*
@@ -1153,7 +1165,15 @@ index 0000000000..54c646c1a8
 +	 */
 +	if (!!((u64)atomic64_read(&sd_share->poc_busy_mask) & bm) == !state)
 +		return;
-+	atomic_or(1 << (bit & 7), &sd_share->poc_pending[bit >> 3]);
++	/*
++	 * poc_aggregate_pull() reads rq->poc_busy_bit after its fully
++	 * ordered xchg took this bit, but atomic64_or() alone is not ordered
++	 * after the store above: on a weakly ordered CPU the bit could be
++	 * seen first and the stale state be pulled into the busy mask.
++	 * Costs nothing on x86.
++	 */
++	smp_wmb();
++	atomic64_or(1ULL << (bit & 63), &sd_share->poc_pending);
 +}
 +/**************************************************************
 + * Idle CPU selection helpers:
@@ -1379,8 +1399,8 @@ index 0000000000..54c646c1a8
 +		 * still-idle local bit and undoes the commit before the wakee
 +		 * gets to run, letting the rest of the burst stack on it.
 +		 */
-+		if (atomic_read(&sd_share->poc_pending[bit >> 3]) & (1 << (bit & 7)))
-+			atomic_and(~(1 << (bit & 7)), &sd_share->poc_pending[bit >> 3]);
++		if (atomic64_read(&sd_share->poc_pending) & (1ULL << bit))
++			atomic64_andnot(1ULL << bit, &sd_share->poc_pending);
 +		smp_mb__after_atomic();
 +		WRITE_ONCE(cpu_rq(cpu)->poc_idle_committed, 1);
 +	}
@@ -1400,7 +1420,8 @@ index 0000000000..54c646c1a8
 +{
 +	struct sched_domain_shared *sd_share;
 +
-+	sd_share = rcu_dereference(per_cpu(sd_llc_shared, cpu));
++	sd_share = rcu_dereference_check(per_cpu(sd_llc_shared, cpu),
++					 rcu_read_lock_any_held());
 +	if (sd_share && sd_share->poc_fast_eligible)
 +		poc_commit_selection(cpu, sd_share);
 +}
@@ -1766,8 +1787,7 @@ index 0000000000..54c646c1a8
 +			}
 +			atomic64_set(&sd->shared->poc_busy_mask, busy);
 +		}
-+		for (int pi = 0; pi < 8; pi++)
-+			atomic_set(&sd->shared->poc_pending[pi], 0);
++		atomic64_set(&sd->shared->poc_pending, 0);
 +	}
 +
 +#ifdef CONFIG_SCHED_SMT
@@ -1986,8 +2006,7 @@ index 0000000000..54c646c1a8
 +			members &= members - 1;
 +		}
 +		atomic64_set(&sd_share->poc_busy_mask, busy);
-+		for (int pi = 0; pi < 8; pi++)
-+			atomic_set(&sd_share->poc_pending[pi], 0);
++		atomic64_set(&sd_share->poc_pending, 0);
 +	}
 +}
 +
@@ -2563,26 +2582,16 @@ index 0000000000..54c646c1a8
 + * WF_SYNC honesty: wakeup-time hooks, called from fair.c:
 + */
 +
-+/* current's own CPU time now, without the rq lock */
-+static inline u64 poc_curr_exec(struct rq *rq)
-+{
-+	struct sched_entity *se = &current->se;
-+	u64 now = READ_ONCE(rq->clock_task) + (local_clock() - READ_ONCE(rq->clock));
-+	s64 delta = (s64)(now - se->exec_start);
-+
-+	return se->sum_exec_runtime + (delta > 0 ? delta : 0);
-+}
-+
 +/*
 + * current issues a WF_SYNC wake.  A pending one less than POC_SYNC_LIE_NS
 + * ago can still be kept by sleeping soon: this wake joins it, and both
 + * are resolved together by the earlier mark.  An older one is a lie
 + * already, as current has not slept; this wake then starts a new mark.
 + */
-+static inline void poc_sync_note_wake(struct rq *rq)
++static inline void poc_sync_note_wake(void)
 +{
 +	struct poc_sync *ps = &current->poc_sync;
-+	u64 now = poc_curr_exec(rq);
++	u64 now = local_clock();
 +
 +	if (ps->mark) {
 +		if (now - (ps->mark - 1) <= POC_SYNC_LIE_NS) {
@@ -2641,7 +2650,8 @@ index 0000000000..54c646c1a8
 +						   int recent)
 +{
 +	struct sched_domain_shared *sd_share =
-+		rcu_dereference(per_cpu(sd_llc_shared, target));
++		rcu_dereference_check(per_cpu(sd_llc_shared, target),
++				      rcu_read_lock_any_held());
 +
 +	if (static_branch_likely(&poc_selector_active)
 +			&& !sched_asym_cpucap_active()
@@ -2677,13 +2687,12 @@ index 0000000000..54c646c1a8
 +/* the fast path of select_task_rq_fair() with POC active */
 +static int poc_select_wake_cpu(struct task_struct *p, int prev, int target, int sync)
 +{
-+	int cpu = smp_processor_id();
 +	bool learn = sync && in_task() && current->sched_class == &fair_sched_class;
 +	u8 verdict = POC_SYNC_NO;
 +	int new_cpu;
 +
 +	if (learn) {
-+		poc_sync_note_wake(cpu_rq(cpu));
++		poc_sync_note_wake();
 +		__this_cpu_write(poc_sync_noted, p);
 +		verdict = poc_sync_decide(p, prev, target);
 +	}
@@ -2726,7 +2735,7 @@ index 0000000000..54c646c1a8
 +	    !static_branch_likely(&poc_selector_active))
 +		return false;
 +	if (__this_cpu_read(poc_sync_noted) != p)
-+		poc_sync_note_wake(rq);
++		poc_sync_note_wake();
 +	__this_cpu_write(poc_sync_noted, NULL);
 +	if (static_branch_likely(&sched_poc_waker_yield) &&
 +	    poc_sync_waker_trusted(curr) &&
@@ -2739,10 +2748,10 @@ index 0000000000..54c646c1a8
 +#endif /* CONFIG_SCHED_POC_SELECTOR */
 diff --git a/kernel/sched/poc_selector.h b/kernel/sched/poc_selector.h
 new file mode 100644
-index 0000000000..6e7e1faa6f
+index 0000000000..0a87ee37dc
 --- /dev/null
 +++ b/kernel/sched/poc_selector.h
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,160 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Piece-Of-Cake (POC) CPU Selector: declarations and inline helpers shared
@@ -2756,6 +2765,8 @@ index 0000000000..6e7e1faa6f
 +#define _KERNEL_SCHED_POC_SELECTOR_H
 +
 +#ifdef CONFIG_SCHED_POC_SELECTOR
++#include <linux/sched/clock.h>
++
 +extern struct static_key_true poc_selector_active;
 +#ifdef CONFIG_SCHED_CLASS_EXT
 +extern void poc_notify_scx(bool scx_active);
@@ -2770,6 +2781,35 @@ index 0000000000..6e7e1faa6f
 +extern struct static_key_true sched_poc_packed;
 +extern void __set_cpu_idle_state_poc(int cpu, int state);
 +extern struct static_key_true sched_poc_waker_yield;
++
++/*
++ * A pending sync wake is timed by how long its waker has been on a CPU since.
++ * While the waker runs, mark - 1 is the local_clock() at which that time would
++ * have started had it never been switched out; while it is switched out,
++ * mark - 1 is the time collected so far.  0 means no pending wake.  Either
++ * form turns into the other by subtracting it from local_clock(), so nothing
++ * is ever compared across CPUs.
++ */
++static __always_inline u64 poc_sync_flip(u64 mark, u64 now)
++{
++	return now - (mark - 1) + 1;
++}
++
++/* the CPU goes from @prev to @next; the rq is locked and interrupts are off */
++static __always_inline void poc_sync_note_switch(struct task_struct *prev,
++						 struct task_struct *next)
++{
++	u64 now;
++
++	if (likely(!(prev->poc_sync.mark | next->poc_sync.mark)))
++		return;
++	now = local_clock();
++	if (prev->poc_sync.mark)
++		prev->poc_sync.mark = poc_sync_flip(prev->poc_sync.mark, now);
++	if (next->poc_sync.mark)
++		next->poc_sync.mark = poc_sync_flip(next->poc_sync.mark, now);
++}
++
 +void poc_aggregate(struct sched_domain_shared *sd_share);
 +void poc_commit_cpu(int cpu);
 +extern unsigned int poc_pull_budget;
@@ -2874,10 +2914,10 @@ index 0000000000..6e7e1faa6f
 +#endif /* _KERNEL_SCHED_POC_SELECTOR_H */
 diff --git a/kernel/sched/poc_sync.h b/kernel/sched/poc_sync.h
 new file mode 100644
-index 0000000000..e645ed7beb
+index 0000000000..14953d4dc0
 --- /dev/null
 +++ b/kernel/sched/poc_sync.h
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,140 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Piece-Of-Cake (POC) CPU Selector: learned WF_SYNC honesty, the per-task
@@ -2901,8 +2941,9 @@ index 0000000000..e645ed7beb
 + * the wakee then waits behind a waker that keeps running.
 + *
 + * Each task therefore remembers its last 16 sync wakes.  One was honest if the
-+ * waker slept after burning at most POC_SYNC_LIE_NS of its own CPU time, and a
-+ * lie once it burned more without sleeping.  Sync wakes issued within that
++ * waker slept after at most POC_SYNC_LIE_NS more on a CPU, and a lie once it
++ * stayed on for longer without sleeping.  Time switched out does not count;
++ * interrupts taken meanwhile do.  Sync wakes issued within that
 + * window of a pending one join it and are resolved with it, by the time from
 + * the first: a waker that wakes several tasks back to back and then sleeps
 + * kept its promise, one that then keeps running broke it.
@@ -2985,7 +3026,7 @@ index 0000000000..e645ed7beb
 +	return !p->poc_sync.sampled || poc_sync_waker_trusted(p);
 +}
 +
-+/* @t's pending sync wake is resolved: @t ran @ran ns of its own CPU after it */
++/* @t's pending sync wake is resolved: @t spent @ran ns on a CPU after it */
 +static inline void poc_sync_resolve(struct task_struct *t, u64 ran)
 +{
 +	struct poc_sync *ps = &t->poc_sync;
@@ -3006,20 +3047,16 @@ index 0000000000..e645ed7beb
 +}
 +
 +/* @p is going to sleep */
-+static inline void poc_sync_note_sleep(struct rq *rq, struct task_struct *p)
++static inline void poc_sync_note_sleep(struct task_struct *p)
 +{
-+	struct sched_entity *se = &p->se;
-+	u64 exec = se->sum_exec_runtime;
++	u64 ran = p->poc_sync.mark - 1;
 +
 +	if (!p->poc_sync.mark)
 +		return;
-+	/* read-only: leave update_curr() to whoever else needs it */
-+	if (cfs_rq_of(se)->curr == se) {
-+		s64 delta = (s64)(rq_clock_task(rq) - se->exec_start);
-+
-+		exec += delta > 0 ? delta : 0;
-+	}
-+	poc_sync_resolve(p, exec - (p->poc_sync.mark - 1));
++	/* still on this CPU: mark - 1 is a start time, see poc_sync_flip() */
++	if (p == current)
++		ran = local_clock() - ran;
++	poc_sync_resolve(p, ran);
 +}
 diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
 index e656c7059b..3a64b164a2 100644
