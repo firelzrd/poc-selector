@@ -1,7 +1,7 @@
-From 7f01124ab997222b8b48e159ec5905ac0a59861f Mon Sep 17 00:00:00 2001
+From df02fb807fe2392c8b2fffd825b67196a13ce517 Mon Sep 17 00:00:00 2001
 From: Masahito S <firelzrd@gmail.com>
-Date: Tue, 1 Dec 2026 18:48:25 +0900
-Subject: [PATCH] 7.4-rc5-poc-selector-v3.0.2
+Date: Tue, 22 Dec 2026 20:22:50 +0900
+Subject: [PATCH] 7.4-rc7-poc-selector-v3.0.2
 
 ---
  include/linux/sched.h          |   23 +
@@ -22,7 +22,7 @@ Subject: [PATCH] 7.4-rc5-poc-selector-v3.0.2
  create mode 100644 kernel/sched/poc_sync.h
 
 diff --git a/include/linux/sched.h b/include/linux/sched.h
-index e4f6323d78..53c47d6722 100644
+index adde12445b..52c17ba57b 100644
 --- a/include/linux/sched.h
 +++ b/include/linux/sched.h
 @@ -815,6 +815,26 @@ struct wake_q_node {
@@ -129,10 +129,10 @@ index c8a7cfa60a..a1c4a449aa 100644
  	bool "Kernel->user space relay support (formerly relayfs)"
  	select IRQ_WORK
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
-index 8f5e15af3c..320d562a4c 100644
+index 514c4b5290..55729ba5d8 100644
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -4675,6 +4675,10 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
+@@ -4666,6 +4666,10 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
  	p->se.vlag			= 0;
  	p->se.rel_deadline		= 0;
  	INIT_LIST_HEAD(&p->se.group_node);
@@ -143,7 +143,7 @@ index 8f5e15af3c..320d562a4c 100644
  
  	/* A delayed task cannot be in clone(). */
  	WARN_ON_ONCE(p->se.sched_delayed);
-@@ -7402,6 +7406,9 @@ static void __sched notrace __schedule(int sched_mode)
+@@ -7393,6 +7397,9 @@ keep_resched:
  		 * changes to task_struct made by pick_next_task().
  		 */
  		RCU_INIT_POINTER(rq->curr, next);
@@ -154,10 +154,10 @@ index 8f5e15af3c..320d562a4c 100644
  		/*
  		 * The membarrier system call requires each architecture
 diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
-index efa1d01d03..afd124d8e8 100644
+index 2fed78e692..a7674d0edf 100644
 --- a/kernel/sched/ext/ext.c
 +++ b/kernel/sched/ext/ext.c
-@@ -7722,6 +7722,9 @@ static void scx_root_disable(struct scx_sched *sch)
+@@ -7791,6 +7791,9 @@ static void scx_root_disable(struct scx_sched *sch)
  	mutex_unlock(&scx_enable_mutex);
  
  	WARN_ON_ONCE(scx_set_enable_state(SCX_DISABLED) != SCX_DISABLING);
@@ -167,7 +167,7 @@ index efa1d01d03..afd124d8e8 100644
  done:
  	scx_bypass(sch, false);
  }
-@@ -9060,6 +9063,10 @@ static void scx_root_enable_workfn(struct kthread_work *work)
+@@ -9129,6 +9132,10 @@ static void scx_root_enable_workfn(struct kthread_work *work)
  		}
  	}
  
@@ -179,7 +179,7 @@ index efa1d01d03..afd124d8e8 100644
  		sch->ops.name, scx_switched_all() ? "" : " (partial)");
  	kobject_uevent(&sch->kobj, KOBJ_ADD);
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
-index 8a55571b97..c05ed413e6 100644
+index 96e6a3b1b3..f6d7015768 100644
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
 @@ -1258,7 +1258,7 @@ static bool update_deadline(struct cfs_rq *cfs_rq, struct sched_entity *se)
@@ -213,7 +213,7 @@ index 8a55571b97..c05ed413e6 100644
  	if (!p->se.sched_delayed)
  		util_est_dequeue(&rq->cfs, p);
  
-@@ -8818,6 +8826,33 @@ void __update_idle_core(struct rq *rq)
+@@ -8818,6 +8826,33 @@ unlock:
  	rcu_read_unlock();
  }
  

@@ -30,6 +30,7 @@ POC Selector distills one specific insight from scx_cake — fast idle-CPU selec
 - **Prefetch-optimized** — conditional cacheline prefetching with "fire early, use late" pipeline
 - **Zero-overhead when disabled** via static keys
 - **Supports up to 64 CPUs per LLC** (single 64-bit word)
+- **POWER7** (asymmetric priority within an SMT core) is not supported: set `kernel.sched_poc_selector=0`
 
 ## Features
 
